@@ -1,0 +1,46 @@
+name: Prepare Mautic 7.2.4
+on:
+  push:
+    branches: [codex/mautic-724-20261213]
+    paths: [.github/workflows/prepare-724.yml]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compare pinned official Apache releases
+        run: |
+          set -euo pipefail
+          mkdir old new update
+          extract() {
+            ref="mautic/mautic@sha256:$2"
+            docker pull "$ref"
+            id=$(docker create "$ref")
+            docker cp "$id:/var/www/html/." - | sudo tar xf - -C "$1"
+            docker rm "$id"
+          }
+          extract old cb5a72a63c855917c2c6eca65cd368b02d8d491bc135d3834e85ba5d575d789c
+          extract new a351673ca5365f37d498e97797c6b7a8d03d77dda9f764e31a02fa5bce31db7d
+          sudo rsync -aicn --delete --exclude=/var/ --exclude=/config/ --out-format='%i|%n' new/ old/ > changes
+          python3 - <<'PY'
+          from pathlib import Path
+          added, deleted = [], []
+          for line in Path('changes').read_text().splitlines():
+              status, path = line.split('|', 1)
+              if path.endswith('/'): continue
+              assert not path.startswith(('/', '-')) and '..' not in Path(path).parts
+              if status.startswith('*deleting'): deleted.append(path)
+              elif status.startswith(('>f','cL','cf')) or (status.startswith('.f') and status[5]=='p'): added.append(path)
+          print(len(added), len(deleted))
+          print([p for p in added+deleted if 'migration' in p.lower() or 'grapesjs' in p.lower()][:60])
+          Path('updated').write_text(''.join(p+'\n' for p in added))
+          Path('update/deleted').write_text(''.join(p+'\n' for p in deleted))
+          PY
+          sudo tar czf update/app.tgz -C new -T "$PWD/updated"
+          cd update && sha256sum app.tgz deleted | tee SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mautic-release-update
+          path: update/
+          retention-days: 7
