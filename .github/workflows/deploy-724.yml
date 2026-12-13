@@ -1,0 +1,37 @@
+name: Deploy verified Mautic 7.2.4 patch
+on:
+  push:
+    branches: [codex/mautic-724-20261213]
+    paths: [.github/workflows/deploy-724.yml]
+permissions:
+  actions: read
+  contents: read
+concurrency: php-security-deployment
+jobs:
+  deploy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Fetch and verify the release delta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 49099484527 --repo "$GITHUB_REPOSITORY" -n mautic-release-update -D update
+          cd update
+          sha256sum -c SHA256SUMS
+          echo '4c7bb25d115c85b8aa470a30e9bf838e405ae9617e3d2bbe88754743ce337644  app.tgz' | sha256sum -c -
+          echo '9d83c9baa626eb3b7f680a5328af02a83ab7e1ecdbe2d48131560222c14c45d5  deleted' | sha256sum -c -
+      - name: Deploy sequentially with health checks and rollback
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST: ${{ vars.PHP_MAINT_HOST }}
+          HOST_KEY: ${{ vars.PHP_MAINT_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test -n "$SSH_KEY" && test -n "$HOST" && test -n "$HOST_KEY" || exit 2
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy
+          printf '%s %s\n' "$HOST" "$HOST_KEY" > ~/.ssh/known_hosts
+          tar cf - update | ssh -o StrictHostKeyChecking=yes -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=20 -i ~/.ssh/deploy "root@$HOST" 'set -eu; umask 077; cd /root/mautic-724-20261213; echo "b8255f10f0ba827816472415decfef9d8220de7e90b5c90e870c835c1475dd3a  deploy.py" | sha256sum -c -; tar xf -; flock -n .lock python3 -u deploy.py > deploy.log 2>&1; echo Verified all three Mautic instances'
