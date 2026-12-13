@@ -1,0 +1,75 @@
+name: Update Mautic
+run-name: Mautic ${{ inputs.version }} • ${{ inputs.mode }}
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable Mautic version (7.x.y, official Apache image)
+        required: true
+        type: string
+      mode:
+        description: Check health only, prepare and inspect the release, or deploy it
+        required: true
+        type: choice
+        default: plan
+        options: [plan, preview, deploy]
+permissions:
+  contents: read
+concurrency:
+  group: php-security-deployment
+  cancel-in-progress: false
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      TARGET: ${{ inputs.version }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate inputs and test update logic
+        run: |
+          set -euo pipefail
+          [[ "$TARGET" =~ ^7\.(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,3})$ ]]
+          [[ "$MODE" =~ ^(plan|preview|deploy)$ ]]
+          python3 scripts/mautic_update.py test "$TARGET"
+      - name: Verify installed versions, databases, HTTP and disk space
+        env:
+          SSH_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          HOST: ${{ vars.PHP_MAINT_HOST }}
+          HOST_KEY: ${{ vars.PHP_MAINT_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          : "${SSH_KEY:?}" "${HOST:?}" "${HOST_KEY:?}"
+          mkdir -p ~/.ssh bundle
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy
+          printf '%s %s\n' "$HOST" "$HOST_KEY" > ~/.ssh/known_hosts
+          printf 'Host deployment\n  HostName %s\n  User root\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n  BatchMode yes\n  ServerAliveInterval 20\n' "$HOST" > ~/.ssh/config
+          ssh deployment "flock -n /run/mautic-update.lock python3 - plan $TARGET" < scripts/mautic_update.py > bundle/plan.json
+          jq -e '.sites | length > 0' bundle/plan.json
+          jq 'del(.sites[].source)' bundle/plan.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build release differences from official Docker images
+        if: inputs.mode != 'plan'
+        run: |
+          set -euo pipefail
+          sudo python3 scripts/mautic_update.py prepare "$TARGET"
+          sudo chown -R "$(id -u):$(id -g)" bundle
+          cp scripts/mautic_update.py bundle/
+          cd bundle
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+      - name: Back up, migrate and verify each changed installation
+        if: inputs.mode == 'deploy'
+        run: |
+          set -euo pipefail
+          dir="/root/mautic-updates/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          tar -C bundle -cf - . | ssh deployment "set -eu; umask 077; mkdir -p /root/mautic-updates; mkdir $dir; cd $dir; tar xf -; sha256sum -c SHA256SUMS"
+          ssh deployment "systemd-run --quiet --wait --collect --unit=mautic-update-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} --working-directory=$dir --property=UMask=0077 --property=StandardOutput=append:$dir/update.log --property=StandardError=inherit /usr/bin/flock -n /run/mautic-update.lock /usr/bin/python3 -u mautic_update.py deploy $TARGET" || {
+            echo "Update stopped. Check $dir/update.log on the server before retrying."
+            exit 1
+          }
+          ssh deployment "grep -E '^(Verified site|Site [0-9]+ (already|pending))' $dir/update.log" | tee -a "$GITHUB_STEP_SUMMARY"
